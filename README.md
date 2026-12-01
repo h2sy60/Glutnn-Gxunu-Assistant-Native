@@ -125,7 +125,7 @@
 - Deployment Target：iOS 26.0（需要 Xcode 26）
 - Bundle ID：`com.h2sy60.GlutnnGxunuAssistant`
 - 显示名：周周有善
-- 版本：1.1.4（build 87）
+- 版本：1.1.5（build 88）
 
 ## 构建（未签名 IPA）
 
