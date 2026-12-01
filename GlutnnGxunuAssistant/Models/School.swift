@@ -294,7 +294,18 @@ let weekdayNames = ["", "星期一", "星期二", "星期三", "星期四", "星
 func weekdayNumber(from text: String) -> Int? {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
-    return weekdayNames.firstIndex(of: trimmed)
+    if let idx = weekdayNames.firstIndex(of: trimmed) { return idx }
+    // 宽容格式（原版 weekTextToNumber 先删“周”再查表）：调课页等来源的
+    // 星期写法不一，“周三”、单个汉字、纯数字都要认，别让星期解析失败
+    // 把整条调课变更的删除跳过。
+    let stripped = trimmed
+        .replacingOccurrences(of: "星期", with: "")
+        .replacingOccurrences(of: "周", with: "")
+    let singles = ["", "一", "二", "三", "四", "五", "六", "日"]
+    if let idx = singles.firstIndex(of: stripped), idx >= 1 { return idx }
+    if stripped == "天" { return 7 }
+    if let n = Int(trimmed), (1...7).contains(n) { return n }
+    return nil
 }
 
 // MARK: - 周次区间解析（从 Flutter 版 parseWeekList 原样移植）

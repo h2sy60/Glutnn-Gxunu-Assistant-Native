@@ -433,10 +433,22 @@ enum GUTService {
         return (first, last)
     }
 
-    /// 把调课变更应用到课表上（旧项目 getScheduleChanges 同款语义）：
-    /// 旧时段有课就从原课程里删掉那一周（删空整条就删掉）；新时段有课就
-    /// 新加一条（带“调课/补课”备注）。只按周、星期、节次重叠匹配，
-    /// 不改其他周次的同一门课。
+    /// 课名归一化（比对用）：去掉全部空白。老师不参与比对——课表页和
+    /// 调课页的老师写法最容易不一致（多人/职称/空格），旧版精确比对
+    /// 老师正是“调课走了旧课还在”的主因之一。
+    private static func normalizeCourseName(_ name: String) -> String {
+        name.filter { !$0.isWhitespace }
+    }
+
+    /// 把调课变更应用到课表上：旧时段删课、新时段加一条（带“调课/补课”备注）。
+    /// 删除定位用混合策略（原版 GlutAssistant 是格子模型、纯按位置清格子；
+    /// 列表模型补一层课名优先）：
+    /// 1. 先圈候选：星期相同、周次含旧周、节次有重叠的课；
+    /// 2. 候选里有课名（去空格）对得上的，只删它（时段交叠两门课时删对的）；
+    /// 3. 都对不上就按位置删候选全部，并记 positional 日志；
+    /// 4. 候选为空记 no course at old slot 日志，方便定位数据对不上。
+    /// 节次只重叠一部分时拆条：那一周从原条摘掉，未被调走的节次段
+    /// （调课范围之前/之后）单独成条、只保留在那一周，不误伤同周其他节次。
     static func applyScheduleChanges(_ changes: [ScheduleChange], to courses: [Course]) -> [Course] {
         var result = courses
         for change in changes {
@@ -444,20 +456,47 @@ enum GUTService {
             if let oldWeek = change.oldWeek,
                let oldWeekday = change.oldWeekday,
                change.oldStartSection >= 1 {
-                result = result.compactMap { course in
-                    guard course.name == change.courseName,
-                          course.teacher == change.teacher,
-                          course.weekday == oldWeekday,
-                          course.weeks.contains(oldWeek),
-                          course.startSection <= change.oldEndSection,
-                          course.endSection >= change.oldStartSection else {
-                        return course
+                let candidates = result.indices.filter { i in
+                    let c = result[i]
+                    return c.weekday == oldWeekday
+                        && c.weeks.contains(oldWeek)
+                        && c.startSection <= change.oldEndSection
+                        && c.endSection >= change.oldStartSection
+                }
+                if candidates.isEmpty {
+                    AppLogger.shared.log("GUT schedule change: no course at old slot week=\(oldWeek) weekday=\(oldWeekday) sections=\(change.oldStartSection)-\(change.oldEndSection) for '\(change.courseName)'")
+                } else {
+                    let targetName = normalizeCourseName(change.courseName)
+                    let nameMatched = candidates.filter { normalizeCourseName(result[$0].name) == targetName }
+                    let targets = nameMatched.isEmpty ? candidates : nameMatched
+                    let mode = nameMatched.isEmpty ? "positional" : "name match"
+                    // 从后往前替换，下标不失效。
+                    for i in targets.reversed() {
+                        let course = result[i]
+                        AppLogger.shared.log("GUT schedule change: removed '\(course.name)' week=\(oldWeek) weekday=\(oldWeekday) sections=\(change.oldStartSection)-\(change.oldEndSection) (\(mode))")
+                        var replacement: [Course] = []
+                        // 原条去掉那一周（其他周次整条保留）。
+                        let restWeeks = course.weeks.filter { $0 != oldWeek }
+                        if !restWeeks.isEmpty {
+                            replacement.append(Course(name: course.name, teacher: course.teacher, location: course.location,
+                                                      weekday: course.weekday, startSection: course.startSection,
+                                                      endSection: course.endSection, weeks: restWeeks, extra: course.extra))
+                        }
+                        // 未被调走的节次段只在那一周保留。
+                        let overlapStart = max(course.startSection, change.oldStartSection)
+                        let overlapEnd = min(course.endSection, change.oldEndSection)
+                        if course.startSection < overlapStart {
+                            replacement.append(Course(name: course.name, teacher: course.teacher, location: course.location,
+                                                      weekday: course.weekday, startSection: course.startSection,
+                                                      endSection: overlapStart - 1, weeks: [oldWeek], extra: course.extra))
+                        }
+                        if overlapEnd < course.endSection {
+                            replacement.append(Course(name: course.name, teacher: course.teacher, location: course.location,
+                                                      weekday: course.weekday, startSection: overlapEnd + 1,
+                                                      endSection: course.endSection, weeks: [oldWeek], extra: course.extra))
+                        }
+                        result.replaceSubrange(i...i, with: replacement)
                     }
-                    let weeks = course.weeks.filter { $0 != oldWeek }
-                    guard !weeks.isEmpty else { return nil }
-                    return Course(name: course.name, teacher: course.teacher, location: course.location,
-                                  weekday: course.weekday, startSection: course.startSection,
-                                  endSection: course.endSection, weeks: weeks, extra: course.extra)
                 }
             }
             // 加新时段。
@@ -468,6 +507,7 @@ enum GUTService {
                                      location: change.newLocation, weekday: newWeekday,
                                      startSection: change.newStartSection, endSection: change.newEndSection,
                                      weeks: [newWeek], extra: change.remark))
+                AppLogger.shared.log("GUT schedule change: added '\(change.courseName)' week=\(newWeek) weekday=\(newWeekday) sections=\(change.newStartSection)-\(change.newEndSection)")
             }
         }
         return result
