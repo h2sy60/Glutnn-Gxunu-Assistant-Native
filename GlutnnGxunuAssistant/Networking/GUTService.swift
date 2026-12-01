@@ -245,11 +245,11 @@ enum GUTService {
         // 拿不到 id 或调课接口失败都跳过，不影响原课表显示；每个关口都记
         // 日志（2026-12-01 教训：全程静默时日志里连调课有没有跑过都看不出来）。
         if showScheduleChange {
-            if let scheduleId = extractScheduleId(from: html) {
+            if let extracted = extractScheduleId(from: html) {
                 let cal = Calendar(identifier: .gregorian)
                 let termStarted = cal.startOfDay(for: Date()) >= cal.startOfDay(for: school.effectiveTermStartDate)
                 if termStarted {
-                    let changes = await fetchScheduleChanges(id: scheduleId, year: year, semester: semester)
+                    let changes = await fetchScheduleChanges(id: extracted.id, timetableType: extracted.timetableType, year: year, semester: semester, referer: url.absoluteString)
                     AppLogger.shared.log("GUT schedule changes: fetched \(changes.count) changes")
                     if !changes.isEmpty {
                         courses = applyScheduleChanges(changes, to: courses)
@@ -295,12 +295,13 @@ enum GUTService {
     /// 从课表页 HTML 里取班级课表 id（旧项目 getSchedule 同款）：
     /// .button[value='班级课表'] 的 onclick 里 "?..." 查询串中的 id。
     /// 拿不到返回 nil，调课直接跳过。
-    static func extractScheduleId(from html: String) -> String? {
+    static func extractScheduleId(from html: String) -> (id: String, timetableType: String?)? {
         // 逐个“班级课表”出现处找：先取它附近 onclick 的完整属性值再解析
-        // id；不行就在附近找 showTimetable 链接。旧实现用 [^"']*? 抓
-        // onclick，遇到 onclick="window.open('...')" 的内层单引号就截断，
-        // 永远抠不到 id（2026-12-01 日志实锤：skipped, schedule id not
-        // found）。原版用 DOM 解析器取属性值，不受引号嵌套影响。
+        // id（顺带解析链接自带的 timetableType，以它为准）；不行就在附近
+        // 找 showTimetable 链接。旧实现用 [^"']*? 抓 onclick，遇到
+        // onclick="window.open('...')" 的内层单引号就截断，永远抠不到 id
+        // （2026-12-01 日志实锤：skipped, schedule id not found）。原版用
+        // DOM 解析器取属性值，不受引号嵌套影响。
         var searchStart = html.startIndex
         var snippetLogged = false
         var foundButton = false
@@ -311,9 +312,11 @@ enum GUTService {
             let window = String(html[start..<end])
             if let onclick = attributeValue(named: "onclick", in: window),
                let id = queryValue("id", in: onclick) {
-                return id
+                let type = queryValue("timetableType", in: onclick)
+                AppLogger.shared.log("GUT schedule changes: id extracted id=\(id) type=\(type ?? "none") onclick=\(String(onclick.prefix(300)))")
+                return (id, type)
             }
-            if let id = timetableId(in: window) { return id }
+            if let link = timetableLink(in: window) { return link }
             if !snippetLogged {
                 // 全失败时把按钮附近原文打进日志，照真实结构改，不再猜。
                 AppLogger.shared.log("GUT schedule changes: button snippet: \(String(window.prefix(600)))")
@@ -325,9 +328,9 @@ enum GUTService {
             AppLogger.shared.log("GUT schedule changes: '班级课表' not found in page")
         }
         // 最后兜底：整页找 showTimetable 链接。
-        if let id = timetableId(in: html) {
+        if let link = timetableLink(in: html) {
             AppLogger.shared.log("GUT schedule changes: id from page-wide timetable link")
-            return id
+            return link
         }
         return nil
     }
@@ -363,17 +366,19 @@ enum GUTService {
         return nil
     }
 
-    /// 找文本里的 showTimetable 链接并取其中的 id 参数。
-    private static func timetableId(in text: String) -> String? {
+    /// 找文本里的 showTimetable 链接，取其中的 id 和（若有）timetableType。
+    private static func timetableLink(in text: String) -> (id: String, timetableType: String?)? {
         guard let regex = try? NSRegularExpression(
             pattern: #"showTimetable[^\s"'<>]*"#,
             options: [.caseInsensitive]
         ) else { return nil }
         let range = NSRange(text.startIndex..., in: text)
         for match in regex.matches(in: text, options: [], range: range) {
-            if let r = Range(match.range, in: text),
-               let id = queryValue("id", in: String(text[r])) {
-                return id
+            if let r = Range(match.range, in: text) {
+                let link = String(text[r])
+                if let id = queryValue("id", in: link) {
+                    return (id, queryValue("timetableType", in: link))
+                }
             }
         }
         return nil
@@ -381,35 +386,62 @@ enum GUTService {
 
     /// 拉调课/补课变更（旧项目 getScheduleChanges 同款）。
     /// GET /academic/manager/coursearrange/showTimetable.do
-    /// （id、yearid=日历年-1980、termid 秋=3/春=1、timetableType=CLASSES、
-    /// sectionType=COMBINE）。失败返回 []，不抛错。
-    static func fetchScheduleChanges(id: String, year: Int, semester: String) async -> [ScheduleChange] {
-        let params = [
-            "id": id,
-            "yearid": String(year - 1980),
-            "termid": semester == "秋" ? "3" : "1",
-            "timetableType": "CLASSES",
-            "sectionType": "COMBINE",
-        ]
-        guard let url = school.url("/academic/manager/coursearrange/showTimetable.do", query: params) else { return [] }
-        let data: Data
-        do {
-            (data, _) = try await client.get(url)
-        } catch {
-            AppLogger.shared.log("GUT schedule changes: network error")
-            return []
+    /// （id、yearid=日历年-1980、termid 秋=3/春=1、sectionType=COMBINE）。
+    /// timetableType：优先用按钮链接自带的；没有就 CLASSES、STUDENT
+    /// 依次试（原版按数据源在两者间选，写死一个曾让服务器回错误页——
+    /// 2026-12-01 日志：2116 字 error page、0 变更）。带 Referer（课表页
+    /// 完整 URL）。错误页把正文压平打进日志拿服务器原话；拿到非错误页
+    /// 就解析返回（0 条即无调课记录，不再换类型）。全失败返回 []。
+    static func fetchScheduleChanges(id: String, timetableType: String?, year: Int, semester: String, referer: String) async -> [ScheduleChange] {
+        var typesToTry: [String] = []
+        if let timetableType, !timetableType.isEmpty {
+            typesToTry.append(timetableType.uppercased())
         }
-        guard let html = decodeGUTHTML(data), !html.isEmpty else {
-            AppLogger.shared.log("GUT schedule changes: empty response")
-            return []
+        for t in ["CLASSES", "STUDENT"] where !typesToTry.contains(t) {
+            typesToTry.append(t)
         }
-        AppLogger.shared.log("GUT schedule changes: response chars=\(html.count)")
-        // 出错页（table.error）直接返回空。
-        if html.contains("table.error") || html.contains(#"class="error""#) {
-            AppLogger.shared.log("GUT schedule changes: error page")
-            return []
+        let termid = semester == "秋" ? "3" : "1"
+        for type in typesToTry {
+            let params = [
+                "id": id,
+                "yearid": String(year - 1980),
+                "termid": termid,
+                "timetableType": type,
+                "sectionType": "COMBINE",
+            ]
+            guard let url = school.url("/academic/manager/coursearrange/showTimetable.do", query: params) else { return [] }
+            AppLogger.shared.log("GUT schedule changes request: type=\(type) id=\(id) yearid=\(year - 1980) termid=\(termid)")
+            let data: Data
+            do {
+                (data, _) = try await client.get(url, headers: ["Referer": referer])
+            } catch {
+                AppLogger.shared.log("GUT schedule changes [\(type)]: network error")
+                continue
+            }
+            guard let html = decodeGUTHTML(data), !html.isEmpty else {
+                AppLogger.shared.log("GUT schedule changes [\(type)]: empty response")
+                continue
+            }
+            AppLogger.shared.log("GUT schedule changes [\(type)]: response chars=\(html.count)")
+            if isErrorPage(html) {
+                let compactBody = html.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                AppLogger.shared.log("GUT schedule changes [\(type)] error page body: \(compactBody)")
+                continue
+            }
+            let changes = parseScheduleChangesHTML(html)
+            AppLogger.shared.log("GUT schedule changes [\(type)]: parsed \(changes.count) changes")
+            return changes
         }
-        return parseScheduleChangesHTML(html)
+        return []
+    }
+
+    /// 错误页判定（收紧版）：含调课数据表的一定不是错误页；否则只认
+    /// 真实标签上的 error 类。旧版裸子串 contains("table.error") 会被
+    /// 样式表里的 CSS 规则（如 table.error td {...}）误报。
+    private static func isErrorPage(_ html: String) -> Bool {
+        if html.contains("infolist_hr") { return false }
+        return html.range(of: #"<(table|div|p|span)[^>]*class=["'][^"']*error[^"']*["']"#,
+                          options: .regularExpression) != nil
     }
 
     /// 解析调课页：第 3 张 .infolist_hr 表（下标 2），行是 .infolist_hr_common。
@@ -601,15 +633,30 @@ enum GUTService {
                     }
                 }
             }
-            // 加新时段。
+            // 加新时段。先去重：教务的 currcourse 基础课表可能已经下发了
+            // 调入的新课（本例第 15 周新课在调课链跑通前就已显示），基础
+            // 课表里已有同名（去空格）、同星期、含那一周、节次重叠的课
+            // 就跳过，别造重复课。
             if let newWeek = change.newWeek,
                let newWeekday = change.newWeekday,
                change.newStartSection >= 1 {
-                result.append(Course(name: change.courseName, teacher: change.teacher,
-                                     location: change.newLocation, weekday: newWeekday,
-                                     startSection: change.newStartSection, endSection: change.newEndSection,
-                                     weeks: [newWeek], extra: change.remark))
-                AppLogger.shared.log("GUT schedule change: added '\(change.courseName)' week=\(newWeek) weekday=\(newWeekday) sections=\(change.newStartSection)-\(change.newEndSection)")
+                let targetName = normalizeCourseName(change.courseName)
+                let alreadyExists = result.contains { existing in
+                    existing.weekday == newWeekday
+                        && existing.weeks.contains(newWeek)
+                        && existing.startSection <= change.newEndSection
+                        && existing.endSection >= change.newStartSection
+                        && normalizeCourseName(existing.name) == targetName
+                }
+                if alreadyExists {
+                    AppLogger.shared.log("GUT schedule change: skipped duplicate add '\(change.courseName)' week=\(newWeek) weekday=\(newWeekday) sections=\(change.newStartSection)-\(change.newEndSection) (already in base schedule)")
+                } else {
+                    result.append(Course(name: change.courseName, teacher: change.teacher,
+                                         location: change.newLocation, weekday: newWeekday,
+                                         startSection: change.newStartSection, endSection: change.newEndSection,
+                                         weeks: [newWeek], extra: change.remark))
+                    AppLogger.shared.log("GUT schedule change: added '\(change.courseName)' week=\(newWeek) weekday=\(newWeekday) sections=\(change.newStartSection)-\(change.newEndSection)")
+                }
             }
         }
         return result
