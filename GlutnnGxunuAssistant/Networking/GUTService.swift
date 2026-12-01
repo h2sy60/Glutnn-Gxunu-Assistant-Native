@@ -296,19 +296,85 @@ enum GUTService {
     /// .button[value='班级课表'] 的 onclick 里 "?..." 查询串中的 id。
     /// 拿不到返回 nil，调课直接跳过。
     static func extractScheduleId(from html: String) -> String? {
-        // 先找 value='班级课表' 的按钮，再取它附近的 onclick。
-        guard let buttonRange = html.range(of: #"value=['"]班级课表['"]"#, options: .regularExpression) else { return nil }
-        // onclick 可能在 value 之前或之后，取按钮前后各 600 字符找 onclick。
-        let start = html.index(buttonRange.lowerBound, offsetBy: -600, limitedBy: html.startIndex) ?? html.startIndex
-        let end = html.index(buttonRange.upperBound, offsetBy: 600, limitedBy: html.endIndex) ?? html.endIndex
-        let window = String(html[start..<end])
-        guard let onclickRange = window.range(of: #"onclick\s*=\s*["'][^"']*?["']"#, options: .regularExpression) else { return nil }
-        let onclick = String(window[onclickRange])
-        guard let qRange = onclick.range(of: "?", options: .backwards) else { return nil }
-        let query = String(onclick[qRange.upperBound...]).replacingOccurrences(of: #"["'].*$"#, with: "", options: .regularExpression)
+        // 逐个“班级课表”出现处找：先取它附近 onclick 的完整属性值再解析
+        // id；不行就在附近找 showTimetable 链接。旧实现用 [^"']*? 抓
+        // onclick，遇到 onclick="window.open('...')" 的内层单引号就截断，
+        // 永远抠不到 id（2026-12-01 日志实锤：skipped, schedule id not
+        // found）。原版用 DOM 解析器取属性值，不受引号嵌套影响。
+        var searchStart = html.startIndex
+        var snippetLogged = false
+        var foundButton = false
+        while let range = html.range(of: "班级课表", range: searchStart..<html.endIndex) {
+            foundButton = true
+            let start = html.index(range.lowerBound, offsetBy: -1200, limitedBy: html.startIndex) ?? html.startIndex
+            let end = html.index(range.upperBound, offsetBy: 1200, limitedBy: html.endIndex) ?? html.endIndex
+            let window = String(html[start..<end])
+            if let onclick = attributeValue(named: "onclick", in: window),
+               let id = queryValue("id", in: onclick) {
+                return id
+            }
+            if let id = timetableId(in: window) { return id }
+            if !snippetLogged {
+                // 全失败时把按钮附近原文打进日志，照真实结构改，不再猜。
+                AppLogger.shared.log("GUT schedule changes: button snippet: \(String(window.prefix(600)))")
+                snippetLogged = true
+            }
+            searchStart = range.upperBound
+        }
+        if !foundButton {
+            AppLogger.shared.log("GUT schedule changes: '班级课表' not found in page")
+        }
+        // 最后兜底：整页找 showTimetable 链接。
+        if let id = timetableId(in: html) {
+            AppLogger.shared.log("GUT schedule changes: id from page-wide timetable link")
+            return id
+        }
+        return nil
+    }
+
+    /// 取某个 HTML 属性的完整值：按开引号类型抓到同种引号为止，
+    /// 内层另一种引号原样保留（等价于 DOM 解析器的属性读取）。
+    private static func attributeValue(named name: String, in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(
+            pattern: "\(name)\\s*=\\s*\"([^\"]*)\"|\(name)\\s*=\\s*'([^']*)'",
+            options: [.caseInsensitive]
+        ) else { return nil }
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: range) else { return nil }
+        for group in 1...2 {
+            if let r = Range(match.range(at: group), in: text) { return String(text[r]) }
+        }
+        return nil
+    }
+
+    /// 从一段文本（URL/onclick 内容）里取查询参数：先把 &amp; 还原成
+    /// &，再取最后一个 ? 之后按 & 拆对。
+    private static func queryValue(_ key: String, in text: String) -> String? {
+        let cleaned = text.replacingOccurrences(of: "&amp;", with: "&")
+        guard let qRange = cleaned.range(of: "?", options: .backwards) else { return nil }
+        let query = cleaned[qRange.upperBound...]
         for pair in query.split(separator: "&") {
             let kv = pair.split(separator: "=", maxSplits: 1)
-            if kv.count == 2, kv[0] == "id" { return String(kv[1]) }
+            if kv.count == 2, kv[0] == key {
+                let value = String(kv[1]).trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+                if !value.isEmpty { return value }
+            }
+        }
+        return nil
+    }
+
+    /// 找文本里的 showTimetable 链接并取其中的 id 参数。
+    private static func timetableId(in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"showTimetable[^\s"'<>]*"#,
+            options: [.caseInsensitive]
+        ) else { return nil }
+        let range = NSRange(text.startIndex..., in: text)
+        for match in regex.matches(in: text, options: [], range: range) {
+            if let r = Range(match.range, in: text),
+               let id = queryValue("id", in: String(text[r])) {
+                return id
+            }
         }
         return nil
     }
