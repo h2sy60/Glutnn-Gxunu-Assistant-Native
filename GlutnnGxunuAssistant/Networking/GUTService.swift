@@ -242,16 +242,24 @@ enum GUTService {
         AppLogger.shared.log("GUT schedule: parsed \(courses.count) courses")
         // build 60：调课/补课（旧项目 getScheduleChanges）——开关开着、学期
         // 已开学、且能从课表页拿到班级课表 id 时，把调课变更应用到课表上。
-        // 拿不到 id 或调课接口失败都静默跳过，不影响原课表显示。
-        if showScheduleChange, let scheduleId = extractScheduleId(from: html) {
-            let cal = Calendar(identifier: .gregorian)
-            let termStarted = cal.startOfDay(for: Date()) >= cal.startOfDay(for: school.effectiveTermStartDate)
-            if termStarted {
-                let changes = await fetchScheduleChanges(id: scheduleId, year: year, semester: semester)
-                if !changes.isEmpty {
-                    courses = applyScheduleChanges(changes, to: courses)
-                    AppLogger.shared.log("GUT schedule: applied \(changes.count) schedule changes, now \(courses.count) courses")
+        // 拿不到 id 或调课接口失败都跳过，不影响原课表显示；每个关口都记
+        // 日志（2026-12-01 教训：全程静默时日志里连调课有没有跑过都看不出来）。
+        if showScheduleChange {
+            if let scheduleId = extractScheduleId(from: html) {
+                let cal = Calendar(identifier: .gregorian)
+                let termStarted = cal.startOfDay(for: Date()) >= cal.startOfDay(for: school.effectiveTermStartDate)
+                if termStarted {
+                    let changes = await fetchScheduleChanges(id: scheduleId, year: year, semester: semester)
+                    AppLogger.shared.log("GUT schedule changes: fetched \(changes.count) changes")
+                    if !changes.isEmpty {
+                        courses = applyScheduleChanges(changes, to: courses)
+                        AppLogger.shared.log("GUT schedule: applied \(changes.count) schedule changes, now \(courses.count) courses")
+                    }
+                } else {
+                    AppLogger.shared.log("GUT schedule changes: skipped, term not started")
                 }
+            } else {
+                AppLogger.shared.log("GUT schedule changes: skipped, schedule id not found")
             }
         }
         return courses
@@ -325,9 +333,16 @@ enum GUTService {
             AppLogger.shared.log("GUT schedule changes: network error")
             return []
         }
-        guard let html = decodeGUTHTML(data), !html.isEmpty else { return [] }
+        guard let html = decodeGUTHTML(data), !html.isEmpty else {
+            AppLogger.shared.log("GUT schedule changes: empty response")
+            return []
+        }
+        AppLogger.shared.log("GUT schedule changes: response chars=\(html.count)")
         // 出错页（table.error）直接返回空。
-        if html.contains("table.error") || html.contains(#"class="error""#) { return [] }
+        if html.contains("table.error") || html.contains(#"class="error""#) {
+            AppLogger.shared.log("GUT schedule changes: error page")
+            return []
+        }
         return parseScheduleChangesHTML(html)
     }
 
@@ -346,17 +361,25 @@ enum GUTService {
         let tables = tableRegex.matches(in: html, options: [], range: range)
         guard tables.count >= 3,
               tables[2].numberOfRanges >= 2,
-              let tableRange = Range(tables[2].range(at: 1), in: html) else { return [] }
+              let tableRange = Range(tables[2].range(at: 1), in: html) else {
+            AppLogger.shared.log("GUT schedule changes parse: infolist tables=\(tables.count)")
+            return []
+        }
         let tableHTML = String(html[tableRange])
         let rows = trRows(tableHTML)
         var changes: [ScheduleChange] = []
         var course = ""
         var teacher = ""
+        var rows17 = 0
+        var rows10 = 0
+        var rowsOther = 0
+        var rejectedSamples: [String] = []
         for rowHTML in rows {
             // 行是数据行还是表头行，按格子数区分（17=标准行，10=扩展行），
             // 表头行是 <th>，tdTexts 取不到格子，自然跳过。
             let texts = tdTexts(rowHTML)
             if texts.count == 17 {
+                rows17 += 1
                 course = texts[2]
                 teacher = texts[4]
                 if let c = makeChange(course: course, teacher: teacher,
@@ -364,14 +387,27 @@ enum GUTService {
                                       newWeek: texts[13], newWeekday: texts[14], newPeriods: texts[15],
                                       newLocation: texts[16]) {
                     changes.append(c)
+                } else if rejectedSamples.count < 3 {
+                    rejectedSamples.append(String(texts.joined(separator: "|").prefix(200)))
                 }
             } else if texts.count == 10 {
+                rows10 += 1
                 if let c = makeChange(course: course, teacher: teacher,
                                       oldWeek: texts[1], oldWeekday: texts[2], oldPeriods: texts[3],
                                       newWeek: texts[6], newWeekday: texts[7], newPeriods: texts[8],
                                       newLocation: texts[9]) {
                     changes.append(c)
+                } else if rejectedSamples.count < 3 {
+                    rejectedSamples.append(String(texts.joined(separator: "|").prefix(200)))
                 }
+            } else if !texts.isEmpty {
+                rowsOther += 1
+            }
+        }
+        if changes.isEmpty {
+            AppLogger.shared.log("GUT schedule changes parse: rows17=\(rows17) rows10=\(rows10) rowsOther=\(rowsOther), 0 changes")
+            for sample in rejectedSamples {
+                AppLogger.shared.log("GUT schedule changes parse: rejected row: \(sample)")
             }
         }
         return changes
