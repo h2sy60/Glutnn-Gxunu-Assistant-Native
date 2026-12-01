@@ -18,7 +18,7 @@ jobs:
     runs-on: macos-26
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Select Xcode 26
         run: |
@@ -59,7 +59,7 @@ jobs:
 
       # Release 已存在（网页端创建时已建）就只传附件；不存在则顺手建一个（自动生成更新说明）。
       - name: Upload IPA to Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: GlutnnGxunuAssistant-${{ github.ref_name }}.ipa
           generate_release_notes: true
